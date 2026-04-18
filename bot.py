@@ -234,8 +234,9 @@ async def build_role_ui(ui_channel_id):
 
     try:
         # Recreate the channel in the same category with all the same settings
-        new_channel = await category.create_text_channel(
+        new_channel = await old_channel.guild.create_text_channel(
             name=name,
+            category=category,
             overwrites=overwrites,
             topic=topic,
             nsfw=nsfw,
@@ -359,6 +360,9 @@ async def on_raw_reaction_remove(payload):
 @bot.command()
 @commands.has_permissions(administrator=True)  # Only admins can add roles
 async def add(ctx, *, role_name):
+    # Determine the effective channel ID — for threads/forum posts use the parent channel
+    channel_id = getattr(ctx.channel, "parent_id", getattr(ctx.channel, "parent", ctx.channel).id) if hasattr(ctx.channel, "parent") else ctx.channel.id
+
     # Insert the role into the DB if it doesn't already exist
     await db.execute("INSERT OR IGNORE INTO roles(name) VALUES(?)", (role_name,))
     # Retrieve the role's ID (whether just inserted or pre-existing)
@@ -369,11 +373,11 @@ async def add(ctx, *, role_name):
     # Link the role to the channel the command was issued in
     await db.execute(
         "INSERT OR IGNORE INTO channel_roles(channel_id, role_id) VALUES(?, ?)",
-        (ctx.channel.id, role_id)
+        (channel_id, role_id)
     )
     await db.commit()
 
-    log(f"Added role '{role_name}' and linked to channel {ctx.channel.id}")
+    log(f"Added role '{role_name}' and linked to channel {channel_id}")
     await ctx.send(f"Linked role '{role_name}' to this channel")
     # Rebuild the UI channel so the new role's card appears
     ui_channel_id = await get_ui_channel_id()
@@ -413,6 +417,9 @@ async def slash_add(interaction: discord.Interaction, role_name: str):
     # Defer ephemerally so the response is only visible to the invoking admin
     await interaction.response.defer(ephemeral=True)
 
+    # Determine the effective channel ID — for threads/forum posts use the parent channel
+    channel_id = getattr(interaction.channel, "parent_id", getattr(interaction.channel, "parent", interaction.channel).id) if hasattr(interaction.channel, "parent") else interaction.channel.id
+
     # Insert the role if it doesn't exist, then retrieve its ID
     await db.execute("INSERT OR IGNORE INTO roles(name) VALUES(?)", (role_name,))
     async with db.execute("SELECT id FROM roles WHERE name=?", (role_name,)) as cur:
@@ -422,11 +429,11 @@ async def slash_add(interaction: discord.Interaction, role_name: str):
     # Link the role to the channel where the slash command was invoked
     await db.execute(
         "INSERT OR IGNORE INTO channel_roles(channel_id, role_id) VALUES(?, ?)",
-        (interaction.channel.id, role_id)
+        (channel_id, role_id)
     )
     await db.commit()
 
-    log(f"[SLASH] Added role '{role_name}' and linked to channel {interaction.channel.id}")
+    log(f"[SLASH] Added role '{role_name}' and linked to channel {channel_id}")
     # Rebuild the UI so the new role card appears immediately
     ui_channel_id = await get_ui_channel_id()
     ui_channel_id = await build_role_ui(ui_channel_id)
@@ -652,21 +659,28 @@ async def on_message(message):
     # Only process if the message has attachments, the channel has linked roles,
     # and the author hasn't suppressed pings with the -nopingy flag
     if message.attachments and rows and "-nopingy" not in message.content:
-        file_url = message.attachments[0].url
+        has_valid_attachment = False
+        file_url = None
 
-        # Strip Discord's CDN query parameters before checking the file extension
-        clean_url = file_url.split("?")[0].lower()
+        for attachment in message.attachments:
+            file_url = attachment.url
 
-        # Only react to ebook/document file types the server cares about
-        valid = clean_url.endswith((".epub", ".txt", ".docx", ".pdf"))
+            # Strip Discord's CDN query parameters before checking the file extension
+            clean_url = file_url.split("?")[0].lower()
 
-        log(f"File URL: {file_url}")
-        log(f"Clean URL: {clean_url}")
-        log(f"Valid extension: {valid}")
+            # Only react to ebook/document file types the server cares about
+            valid = clean_url.endswith((".epub", ".txt", ".docx", ".pdf"))
 
-        if valid:
-            log(f"Detected new file in channel {channel_id}: {file_url}")
+            log(f"File URL: {file_url}")
+            log(f"Clean URL: {clean_url}")
+            log(f"Valid extension: {valid}")
 
+            if valid:
+                has_valid_attachment = True
+                log(f"Detected new file in channel {channel_id}: {file_url}")
+                break
+
+        if has_valid_attachment:
             # For each role linked to this channel, ping its subscribers
             for (role_id,) in rows:
                 users = await get_users_for_role(role_id)
@@ -707,24 +721,24 @@ async def on_message(message):
 @tasks.loop(hours=1)
 async def cleanup_users():
     # Run once per hour to prune subscriptions for users who have left the server
+    valid_ids = set()
     for guild in bot.guilds:
-        # Build the set of currently present member IDs
-        valid_ids = {member.id for member in guild.members}
+        # Build the set of currently present member IDs across all guilds
+        valid_ids.update(member.id for member in guild.members)
 
-        # Fetch all user IDs that currently have at least one subscription in the DB
-        async with db.execute("SELECT user_id FROM user_roles") as cur:
-            all_ids = {r[0] for r in await cur.fetchall()}
+    # Fetch all user IDs that currently have at least one subscription in the DB
+    async with db.execute("SELECT user_id FROM user_roles") as cur:
+        all_ids = {r[0] for r in await cur.fetchall()}
 
-        # Any ID in the DB but not in the guild is a former member — remove their subscriptions
-        invalid = all_ids - valid_ids
+    # Any ID in the DB but not in any guild is a former member — remove their subscriptions
+    invalid = all_ids - valid_ids
 
+    if invalid:
         for uid in invalid:
             await db.execute("DELETE FROM user_roles WHERE user_id=?", (uid,))
 
         await db.commit()
-
-        if invalid:
-            log(f"Cleanup removed {len(invalid)} stale user-role entries.")
+        log(f"Cleanup removed {len(invalid)} stale user-role entries.")
 
 
 @bot.event
